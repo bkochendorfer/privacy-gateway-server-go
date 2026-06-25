@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/chris-wood/ohttp-go"
 	"github.com/cloudflare/circl/hpke"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 const (
@@ -63,6 +65,9 @@ const (
 	logFormatEnvironmentVariable             = "LOG_FORMAT"
 	targetRewritesVariables                  = "TARGET_REWRITES"
 	prometheusConfigVariable                 = "PROMETHEUS_CONFIG"
+	// Comma-separated request paths excluded from tracing. Defaults to the
+	// health endpoint so liveness/readiness probe traffic isn't traced.
+	otelIgnoredPathsEnvVariable = "OTEL_TRACES_IGNORED_PATHS"
 
 	// Values for LOG_FORMAT environment variable
 	logFormatDefault = "default"
@@ -169,6 +174,21 @@ func main() {
 		os.Exit(0)
 	}
 
+	// Configure OpenTelemetry tracing. No-op unless OTEL_EXPORTER_OTLP_ENDPOINT
+	// is set. Reuses the monitoring service name so traces and metrics share an
+	// identity.
+	otelServiceName := getStringEnv(monitoringServiceNameEnvironmentVariable, defaultMonitoringServiceName)
+	shutdownTracer, err := initTracer(context.Background(), otelServiceName)
+	if err != nil {
+		slog.Error("Failed to initialize OpenTelemetry tracing", "error", err)
+		os.Exit(1)
+	}
+	defer func() {
+		if err := shutdownTracer(context.Background()); err != nil {
+			slog.Warn("Error shutting down tracer provider", "error", err)
+		}
+	}()
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = defaultPort
@@ -245,7 +265,7 @@ func main() {
 
 	// Create the default HTTP handler
 	httpHandler := FilteredHttpRequestHandler{
-		client:         HTTPClientRequestHandler{client: &http.Client{}},
+		client:         HTTPClientRequestHandler{client: &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}},
 		allowedOrigins: allowedOrigins,
 		targetRewrites: targetRewrites,
 	}
@@ -363,13 +383,37 @@ func main() {
 		target:        target,
 	}
 
-	http.HandleFunc(gatewayEndpoint, server.target.gatewayHandler)
-	http.HandleFunc(echoEndpoint, server.target.gatewayHandler)
-	http.HandleFunc(metadataEndpoint, server.target.gatewayHandler)
-	http.HandleFunc(healthEndpoint, server.healthCheckHandler)
-	http.HandleFunc(legacyConfigEndpoint, target.legacyConfigHandler)
-	http.HandleFunc(configEndpoint, target.configHandler)
-	http.HandleFunc("/", server.indexHandler)
+	mux := http.NewServeMux()
+	mux.HandleFunc(gatewayEndpoint, server.target.gatewayHandler)
+	mux.HandleFunc(echoEndpoint, server.target.gatewayHandler)
+	mux.HandleFunc(metadataEndpoint, server.target.gatewayHandler)
+	mux.HandleFunc(healthEndpoint, server.healthCheckHandler)
+	mux.HandleFunc(legacyConfigEndpoint, target.legacyConfigHandler)
+	mux.HandleFunc(configEndpoint, target.configHandler)
+	mux.HandleFunc("/", server.indexHandler)
+
+	// Paths excluded from tracing (e.g. the health endpoint, which the
+	// liveness/readiness probes hit constantly). Comma-separated; defaults to
+	// the configured health endpoint.
+	ignoredTracePaths := map[string]bool{}
+	for _, p := range strings.Split(getStringEnv(otelIgnoredPathsEnvVariable, healthEndpoint), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			ignoredTracePaths[p] = true
+		}
+	}
+
+	// Wrap the mux so every inbound request produces a server span and trace
+	// context is extracted from inbound headers (relay -> gateway). Spans are
+	// named by method + path. No-op exporter when tracing is disabled.
+	rootHandler := otelhttp.NewHandler(mux, "ohttp-gateway",
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.Method + " " + r.URL.Path
+		}),
+		otelhttp.WithFilter(func(r *http.Request) bool {
+			// Returning false skips span creation for this request.
+			return !ignoredTracePaths[r.URL.Path]
+		}),
+	)
 
 	var b bytes.Buffer
 	server.formatConfiguration(io.Writer(&b))
@@ -377,11 +421,11 @@ func main() {
 
 	if enableTLSServe {
 		slog.Debug("Listening", "cert", certFile, "key", "keyFile", "port", port)
-		slog.Error("error serving TLS", "error", http.ListenAndServeTLS(fmt.Sprintf(":%s", port), certFile, keyFile, nil))
+		slog.Error("error serving TLS", "error", http.ListenAndServeTLS(fmt.Sprintf(":%s", port), certFile, keyFile, rootHandler))
 		os.Exit(1)
 	} else {
 		slog.Debug("Listening without enabling TLS", "port", port)
-		slog.Error("error serving non-TLS", "error", http.ListenAndServe(fmt.Sprintf(":%s", port), nil))
+		slog.Error("error serving non-TLS", "error", http.ListenAndServe(fmt.Sprintf(":%s", port), rootHandler))
 		os.Exit(1)
 	}
 }

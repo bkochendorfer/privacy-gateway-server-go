@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io/ioutil"
 	"log/slog"
@@ -99,23 +100,30 @@ type DefaultEncapsulationHandler struct {
 // corresponding application payload to the AppContentHandler for producing a response to encapsulate
 // and return.
 func (h DefaultEncapsulationHandler) Handle(outerRequest *http.Request, encapsulatedReq ohttp.EncapsulatedRequest, metrics Metrics) (ohttp.EncapsulatedResponse, error) {
+	ctx, span := tracer.Start(outerRequest.Context(), "ohttp.handle")
+	defer span.End()
+
 	if !h.gateway.MatchesConfig(encapsulatedReq) {
 		metrics.Fire(metricsResultConfigurationMismatch)
 		return EncapsulationFail(ConfigMismatchError)
 	}
 
-	binaryRequest, context, err := h.gateway.DecapsulateRequest(encapsulatedReq)
+	_, decapSpan := tracer.Start(ctx, "ohttp.decapsulate")
+	binaryRequest, encapContext, err := h.gateway.DecapsulateRequest(encapsulatedReq)
+	decapSpan.End()
 	if err != nil {
 		metrics.Fire(metricsResultDecapsulationFailed)
 		return EncapsulationFail(EncapsulationError)
 	}
 
-	binaryResponse, err := h.appHandler.Handle(binaryRequest, metrics)
+	binaryResponse, err := h.appHandler.Handle(ctx, binaryRequest, metrics)
 	if err != nil {
 		return EncapsulationFail(err)
 	}
 
-	encapsulatedResponse, err := context.EncapsulateResponse(binaryResponse)
+	_, encapSpan := tracer.Start(ctx, "ohttp.encapsulate")
+	encapsulatedResponse, err := encapContext.EncapsulateResponse(binaryResponse)
+	encapSpan.End()
 	if err != nil {
 		metrics.Fire(metricsResultEncapsulationFailed)
 		return EncapsulationFail(EncapsulationError)
@@ -139,7 +147,7 @@ func (h MetadataEncapsulationHandler) Handle(outerRequest *http.Request, encapsu
 		return EncapsulationFail(ConfigMismatchError)
 	}
 
-	_, context, err := h.gateway.DecapsulateRequest(encapsulatedReq)
+	_, encapContext, err := h.gateway.DecapsulateRequest(encapsulatedReq)
 	if err != nil {
 		metrics.Fire(metricsResultDecapsulationFailed)
 		return EncapsulationFail(EncapsulationError)
@@ -152,7 +160,7 @@ func (h MetadataEncapsulationHandler) Handle(outerRequest *http.Request, encapsu
 		return EncapsulationFail(GatewayInternalServerError)
 	}
 
-	encapsulatedResponse, err := context.EncapsulateResponse(binaryResponse)
+	encapsulatedResponse, err := encapContext.EncapsulateResponse(binaryResponse)
 	if err != nil {
 		metrics.Fire(metricsResultEncapsulationFailed)
 		return EncapsulationFail(EncapsulationError)
@@ -164,7 +172,7 @@ func (h MetadataEncapsulationHandler) Handle(outerRequest *http.Request, encapsu
 
 // AppContentHandler processes application-specific request content and produces response content.
 type AppContentHandler interface {
-	Handle(binaryRequest []byte, metrics Metrics) ([]byte, error)
+	Handle(ctx context.Context, binaryRequest []byte, metrics Metrics) ([]byte, error)
 }
 
 // EchoAppHandler is an AppContentHandler that returns the application request as the response.
@@ -172,7 +180,7 @@ type EchoAppHandler struct {
 }
 
 // Handle returns the input request as the response.
-func (h EchoAppHandler) Handle(binaryRequest []byte, metrics Metrics) ([]byte, error) {
+func (h EchoAppHandler) Handle(ctx context.Context, binaryRequest []byte, metrics Metrics) ([]byte, error) {
 	metrics.Fire(metricsResultSuccess)
 	return binaryRequest, nil
 }
@@ -202,7 +210,7 @@ func (h ProtoHTTPAppHandler) wrappedError(e error, metrics Metrics) ([]byte, err
 // translates the result into an equivalent http.Request object to be processed by the handler's HttpRequestHandler.
 // The http.Response result from the handler is then translated back into an equivalent protobuf-based HTTP
 // response and returned to the caller.
-func (h ProtoHTTPAppHandler) Handle(binaryRequest []byte, metrics Metrics) ([]byte, error) {
+func (h ProtoHTTPAppHandler) Handle(ctx context.Context, binaryRequest []byte, metrics Metrics) ([]byte, error) {
 	req := &Request{}
 	if err := proto.Unmarshal(binaryRequest, req); err != nil {
 		metrics.Fire(metricsResultContentDecodingFailed)
@@ -215,7 +223,7 @@ func (h ProtoHTTPAppHandler) Handle(binaryRequest []byte, metrics Metrics) ([]by
 		return h.wrappedError(PayloadMarshallingError, metrics)
 	}
 
-	httpResponse, err := h.httpHandler.Handle(httpRequest, metrics)
+	httpResponse, err := h.httpHandler.Handle(ctx, httpRequest, metrics)
 	if err != nil {
 		if err == GatewayTargetForbiddenError {
 			// Return 403 (Forbidden) in the event the client request was for a
@@ -262,14 +270,14 @@ func (h BinaryHTTPAppHandler) wrappedError(e error, metrics Metrics) ([]byte, er
 // translates the result into an equivalent http.Request object to be processed by the handler's HttpRequestHandler.
 // The http.Response result from the handler is then translated back into an equivalent binary HTTP
 // response and returned to the caller.
-func (h BinaryHTTPAppHandler) Handle(binaryRequest []byte, metrics Metrics) ([]byte, error) {
+func (h BinaryHTTPAppHandler) Handle(ctx context.Context, binaryRequest []byte, metrics Metrics) ([]byte, error) {
 	req, err := ohttp.UnmarshalBinaryRequest(binaryRequest)
 	if err != nil {
 		metrics.Fire(metricsResultContentDecodingFailed)
 		return h.wrappedError(PayloadMarshallingError, metrics)
 	}
 
-	resp, err := h.httpHandler.Handle(req, metrics)
+	resp, err := h.httpHandler.Handle(ctx, req, metrics)
 	if err != nil {
 		if err == GatewayTargetForbiddenError {
 			// Return 403 (Forbidden) in the event the client request was for a
@@ -300,7 +308,7 @@ type TargetRewrite struct {
 // HTTPRequestHandler handles HTTP requests to produce responses.
 type HTTPRequestHandler interface {
 	// Handle takes a http.Request and resolves it to produce a http.Response.
-	Handle(req *http.Request, metrics Metrics) (*http.Response, error)
+	Handle(ctx context.Context, req *http.Request, metrics Metrics) (*http.Response, error)
 }
 
 // HTTPClientRequestHandler represents a HttpRequestHandler that handles requests by sending them
@@ -309,8 +317,10 @@ type HTTPClientRequestHandler struct {
 	client *http.Client
 }
 
-func (h HTTPClientRequestHandler) Handle(req *http.Request, metrics Metrics) (*http.Response, error) {
-	return h.client.Do(req)
+func (h HTTPClientRequestHandler) Handle(ctx context.Context, req *http.Request, metrics Metrics) (*http.Response, error) {
+	// Carry the inbound trace context onto the outbound request so the otelhttp
+	// transport emits the target call as a child of the gateway server span.
+	return h.client.Do(req.WithContext(ctx))
 }
 
 // FilteredHttpRequestHandler represents a HttpRequestHandler that restricts
@@ -323,7 +333,7 @@ type FilteredHttpRequestHandler struct {
 
 // Handle processes HTTP requests to targets that are permitted according to a list of
 // allowed targets.
-func (h FilteredHttpRequestHandler) Handle(req *http.Request, metrics Metrics) (*http.Response, error) {
+func (h FilteredHttpRequestHandler) Handle(ctx context.Context, req *http.Request, metrics Metrics) (*http.Response, error) {
 	if h.allowedOrigins != nil {
 		_, ok := h.allowedOrigins[req.Host]
 		if !ok {
@@ -341,7 +351,7 @@ func (h FilteredHttpRequestHandler) Handle(req *http.Request, metrics Metrics) (
 		}
 	}
 
-	resp, err := h.client.Handle(req, metrics)
+	resp, err := h.client.Handle(ctx, req, metrics)
 	if err != nil {
 		metrics.Fire(metricsResultTargetRequestFailed)
 		return nil, err

@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -87,7 +88,7 @@ func mustGetMetricsFactory(t *testing.T, gateway gatewayResource) *MockMetricsFa
 
 type MockHTTPRequestHandler struct{}
 
-func (d MockHTTPRequestHandler) Handle(req *http.Request, metrics Metrics) (*http.Response, error) {
+func (d MockHTTPRequestHandler) Handle(ctx context.Context, req *http.Request, metrics Metrics) (*http.Response, error) {
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		// Echo the URL back so tests can examine the scheme and host
